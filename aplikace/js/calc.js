@@ -1,6 +1,6 @@
 // Výpočty: rozpočítání spotřeby mezi odečty do jednotlivých dnů podle teplot, ceny, zálohy, srovnání.
 import {
-  DAY, sum, dkey, parseKey, addDays, addMonths, startOfDay, daysInMonth, mondayOf, monthStart, todayKey,
+  DAY, sum, dkey, parseKey, addDays, addMonths, startOfDay, mondayOf, monthStart, todayKey,
 } from './util.js';
 import { HDD_BASE, HDD_LIMIT } from './data.js';
 
@@ -98,7 +98,7 @@ function climatology(temps) {
 export function analyze(state, now = Date.now()) {
   const R = sortedReadings(state);
   const temps = state.weather?.days || {};
-  const tariffs = [...state.tariffs].sort((a, b) => (a.from < b.from ? -1 : a.from > b.from ? 1 : 0));
+  const periods = [...state.periods].sort((a, b) => (a.from < b.from ? -1 : a.from > b.from ? 1 : 0));
   const intervals = [];
   for (let i = 1; i < R.length; i++) {
     const a = R[i - 1], b = R[i];
@@ -111,23 +111,28 @@ export function analyze(state, now = Date.now()) {
   const daily = new Map();
   for (const it of good) allocate(it, model, temps, daily);
   return {
-    R, temps, tariffs, intervals, model, daily, now,
+    R, temps, periods, intervals, model, daily, now,
     clim: climatology(temps),
     first: R[0]?.t ?? null,
     last: R.at(-1)?.t ?? null,
   };
 }
 
-// Ceník platný v daný den (poslední s datem „od“ ≤ den; před prvním platí ten první).
-export function tariffFor(A, key) {
-  let cur = A.tariffs[0];
-  for (const t of A.tariffs) if (t.from <= key) cur = t;
+// Období platné v daný den (poslední s datem „od“ ≤ den; před prvním platí to první).
+export function periodFor(A, key) {
+  let cur = A.periods[0];
+  for (const p of A.periods) if (p.from <= key) cur = p;
   return cur;
 }
 
-// Cena za m³ bez stálých platů, s DPH.
-export const pricePerM3 = (t) => (t.kwh / 1000) * (t.commodity + t.dist) * (1 + t.vat / 100);
-export const fixedPerMonth = (t) => (t.commodityFee + t.distFee) * (1 + t.vat / 100);
+// Cena za 1 m³ se vším (plyn, distribuce, stálé platby, DPH) v daný den.
+export const priceAt = (A, key) => periodFor(A, key)?.price ?? 0;
+
+// Měsíční záloha platná v daný den (0, když žádná není).
+export const advanceAt = (A, key) => {
+  const p = periodFor(A, key);
+  return p && p.from <= key ? p.advance || 0 : 0;
+};
 
 // Očekávaná spotřeba dne podle modelu (pro dny bez odečtu).
 export function expected(A, key) {
@@ -145,7 +150,7 @@ export function expected(A, key) {
 // Součty za období [from, to). S estimate doplní dny bez odečtů odhadem (nejvýš do času until).
 export function aggregate(A, from, to, opt = {}) {
   const r = {
-    m3: 0, base: 0, heat: 0, mwh: 0, variable: 0, fixed: 0, cost: 0,
+    m3: 0, base: 0, heat: 0, cost: 0,
     days: 0, cov: 0, est: 0, estM3: 0, hdd: 0, tSum: 0, tN: 0, maxSpan: 0,
   };
   for (let d = from; d < to; d = addDays(d, 1)) {
@@ -154,17 +159,13 @@ export function aggregate(A, from, to, opt = {}) {
     r.days++;
     const t = A.temps[key];
     if (t != null) { r.tSum += t; r.tN++; r.hdd += hdd(t); }
-    const tar = tariffFor(A, key);
-    const perM3 = pricePerM3(tar);
-    const fixedDay = fixedPerMonth(tar) / daysInMonth(d);
+    const perM3 = priceAt(A, key);
     const x = A.daily.get(key);
     let cov = 0;
     if (x) {
       cov = x.cov;
       r.m3 += x.m3; r.base += x.base; r.heat += x.heat;
-      r.mwh += (x.m3 * tar.kwh) / 1000;
-      r.variable += x.m3 * perM3;
-      r.fixed += fixedDay * x.cov;
+      r.cost += x.m3 * perM3;
       r.cov += x.cov;
       r.maxSpan = Math.max(r.maxSpan, x.span);
     }
@@ -178,14 +179,11 @@ export function aggregate(A, from, to, opt = {}) {
         const e = expected(A, key);
         r.m3 += e.m3 * frac; r.base += e.base * frac; r.heat += e.heat * frac;
         r.estM3 += e.m3 * frac;
-        r.mwh += (e.m3 * frac * tar.kwh) / 1000;
-        r.variable += e.m3 * frac * perM3;
-        r.fixed += fixedDay * frac;
+        r.cost += e.m3 * frac * perM3;
         r.est += frac;
       }
     }
   }
-  r.cost = r.variable + r.fixed;
   r.tAvg = r.tN ? r.tSum / r.tN : null;
   r.complete = r.cov >= r.days - 0.02;
   return r;
@@ -266,15 +264,14 @@ export function heatingEfficiency(A) {
 // ---------- zálohy a vyúčtování ----------
 export function billing(A, state, now = Date.now()) {
   const b = state.billing || {};
-  if (!b.start || !state.advances.length) return null;
+  if (!b.start || !A.periods.some((p) => p.advance > 0)) return null;
   const yearOn = (d, n) => new Date(d.getFullYear() + n, d.getMonth(), d.getDate());
   const today = startOfDay(now);
   let start = parseKey(b.start);
   let end = yearOn(start, 1);
   while (end <= today) { start = end; end = yearOn(start, 1); }
 
-  const adv = [...state.advances].sort((x, y) => (x.from < y.from ? -1 : 1));
-  const amountAt = (key) => { let a = 0; for (const x of adv) if (x.from <= key) a = x.amount; return a; };
+  const amountAt = (key) => advanceAt(A, key);
   const payDay = Math.min(28, Math.max(1, Math.round(b.payDay || 15)));
   const pays = [];
   for (let m = monthStart(start); m < end; m = addMonths(m, 1)) {
@@ -301,12 +298,4 @@ export function billing(A, state, now = Date.now()) {
     monthly: amountAt(todayKey()),
     measured: costNow.days ? costNow.cov / costNow.days : 0,
   };
-}
-
-// Průměrná cena za m³ včetně stálých platů za posledních 365 dní s odečty.
-export function avgPrice(A) {
-  if (!A.last) return null;
-  const to = startOfDay(A.last);
-  const r = aggregate(A, addDays(to, -365), to);
-  return r.m3 > 5 ? { perM3: r.cost / r.m3, ...r } : null;
 }

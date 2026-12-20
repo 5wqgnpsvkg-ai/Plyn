@@ -6,8 +6,8 @@ import {
   fmtNum, fmtM3, fmtKc, fmtSigned, fmtTemp, fmtPct, meterDigits, fmtMeter,
 } from './util.js';
 import {
-  analyze, aggregate, weeks, months, years, yearBefore, lastFullWeek, heatingEfficiency, billing, avgPrice,
-  tariffFor, pricePerM3, fixedPerMonth, expected, hdd,
+  analyze, aggregate, weeks, months, years, yearBefore, lastFullWeek, heatingEfficiency, billing,
+  periodFor, priceAt, advanceAt, expected, hdd,
 } from './calc.js';
 import { searchPlace, updateWeather } from './weather.js';
 import {
@@ -15,7 +15,7 @@ import {
 } from './photos.js';
 import { barChart, chartLegend } from './charts.js';
 
-export const APP_VERSION = '0.1.1';
+export const APP_VERSION = '0.1.2';
 
 const ui = {
   tab: 'home',
@@ -97,6 +97,7 @@ function estimateBetween(t0, t1) {
 // ---------- vykreslení ----------
 function render() {
   A = analyze(state);
+  document.body.classList.remove('typing');
   $('#app').innerHTML = ui.view === 'entry' && ui.entry ? viewEntry() : viewTabs();
   $('#sheet').innerHTML = ui.sheet ? `<div class="sheet-bg" data-a="closeSheet"><div class="sheet" data-a="noop" role="dialog"><div class="grab"></div>${sheetHtml()}</div></div>` : '';
   document.body.classList.toggle('noscroll', !!ui.sheet);
@@ -213,7 +214,7 @@ function setupHints() {
     h += `<section class="card notice"><div><b>Nastav obec pro teploty</b><div class="small muted">Aplikace pak rozpozná, kolik jde na topení a kolik na vodu a vaření, a porovná zimy mezi sebou.</div></div>
       <button class="btn sm" data-a="nav" data-tab="settings">Nastavit</button></section>`;
   }
-  if (tariffFor(A, todayKey())?.approx) {
+  if (periodFor(A, todayKey())?.approx) {
     h += `<p class="small muted center">Cena platná teď je jen odhad. Až budeš znát přesnou, uprav ji v <a href="#" data-a="nav" data-tab="prices">Cenách</a>.</p>`;
   }
   return h;
@@ -277,9 +278,8 @@ function entryCheck(e) {
   if (prev) {
     const dv = v - prev.v;
     const exp = estimateBetween(prev.t, e.t);
-    const tar = tariffFor(A, dkey(new Date(e.t)));
     html += `<div class="info-line"><span>Od předchozího odečtu (${fmtSpan(e.t - prev.t)})</span><b>${fmtM3(dv, 2)}</b></div>
-      <div class="info-line"><span>Cena plynu bez stálých plateb</span><b>≈ ${fmtKc(dv * pricePerM3(tar))}</b></div>`;
+      <div class="info-line"><span>To stojí asi</span><b>${fmtKc(dv * priceAt(A, dkey(new Date(e.t))))}</b></div>`;
     if (exp > 0.5 && dv > exp * 2.5 + 1) html += noteBox('Spotřeba vychází mnohem vyšší než obvykle. Zkontroluj číslice.');
     else if (A.model.fitted && exp > 3 && dv < exp * 0.3) html += noteBox('Spotřeba vychází mnohem nižší než obvykle. Zkontroluj číslice.');
   } else {
@@ -328,15 +328,15 @@ function viewEntry() {
   return `<div class="bar-top"><button class="back" data-a="cancelEntry">${I.left} ${q ? 'Konec' : 'Zpět'}</button><b>${title}</b><span class="spacer"></span></div>
   <div class="entry">
     ${photo}
-    <label class="field mt"><span>Datum a čas odečtu</span>
+    <label class="field mt entry-time"><span>Datum a čas odečtu</span>
       <input class="inp" type="datetime-local" id="entryTime" value="${toLocalInput(e.t)}"></label>
     <div class="small muted" id="dateSrc">${dateSourceNote(e)}</div>
-    <div class="label">Stav plynoměru</div>
+    <div class="label meter-label">Stav plynoměru</div>
     <div class="meter">
       <div class="meter-boxes">${digitBoxes(e)}</div><span class="meter-unit">m³</span>
       <input id="digits" class="meter-input" type="text" inputmode="numeric" pattern="[0-9]*" autocomplete="off" maxlength="8" value="${esc(e.digits)}" aria-label="Stav plynoměru, osm číslic">
     </div>
-    <div class="small muted">Černé číslice jsou celé m³, červené desetinné. Opiš všech 8 včetně nul na začátku.</div>
+    <div class="small muted meter-hint">Černé číslice jsou celé m³, červené desetinné. Opiš všech 8 včetně nul na začátku.</div>
     <div id="entryInfo" class="entry-info">${chk.html}</div>
   </div>
   <div class="bar-nav">${q ? '<button class="btn" data-a="skipQueue">Přeskočit</button>' : ''}
@@ -352,6 +352,52 @@ function refreshEntryDom() {
   if (info) info.innerHTML = entryCheck(e).html;
   const src = $('#dateSrc');
   if (src) src.textContent = dateSourceNote(e);
+}
+
+// ---------- psaní stavu s fotkou na očích ----------
+// Při psaní stavu se schová datum a nápovědy, fotka se zmenší přesně do místa nad klávesnicí
+// a stránka zůstane nahoře, takže je vidět fotka i číslice zároveň.
+const KB_GUESS = 340; // odhad výšky číselné klávesnice iPhonu, než skutečně vyjede
+let fullH = window.visualViewport?.height || window.innerHeight; // výška obrazovky bez klávesnice
+const viewH = () => window.visualViewport?.height || window.innerHeight;
+
+function imgContentRect(img) {
+  const r = img.getBoundingClientRect();
+  if (getComputedStyle(img).objectFit !== 'contain' || !img.naturalWidth) return r;
+  const s = Math.min(r.width / img.naturalWidth, r.height / img.naturalHeight);
+  const w = img.naturalWidth * s;
+  const h = img.naturalHeight * s;
+  return { left: r.left + (r.width - w) / 2, top: r.top + (r.height - h) / 2, width: w, height: h };
+}
+
+function fitTypingPhoto() {
+  if (!document.body.classList.contains('typing')) return;
+  const box = $('.photo-box');
+  const meter = $('.meter');
+  if (!box || !meter) return;
+  const h = viewH();
+  const kbOpen = h < fullH - 120;
+  const avail = kbOpen ? h : fullH - KB_GUESS;
+  const b = box.getBoundingClientRect();
+  const below = meter.getBoundingClientRect().bottom - b.bottom; // mezera pod fotkou až po spodek číslic
+  const top = b.top + window.scrollY;
+  const photoH = Math.max(140, Math.floor(avail - top - below - 10));
+  document.body.style.setProperty('--photo-h', `${photoH}px`);
+  window.scrollTo(0, 0);
+}
+
+let typingTimer = null;
+function startTyping() {
+  if (!$('.photo-box:not(.missing)') || !matchMedia('(pointer: coarse)').matches) return;
+  document.body.classList.add('typing');
+  fitTypingPhoto();
+  clearTimeout(typingTimer);
+  typingTimer = setTimeout(fitTypingPhoto, 450); // pojistka, kdyby iPhone stránku po vyjetí klávesnice ještě posunul
+}
+
+function stopTyping() {
+  clearTimeout(typingTimer);
+  document.body.classList.remove('typing');
 }
 
 function openEntry(opts = {}) {
@@ -518,18 +564,18 @@ function viewStats() {
   const sel = periods.find((p) => p.key === ui.statsSel) || [...periods].reverse().find((p) => p.complete) || periods.at(-1);
   const kc = ui.statsUnit === 'kc';
   const bars = periods.map((p, i) => {
-    const perM3 = p.m3 > 0 ? p.variable / p.m3 : 0;
+    const perM3 = p.m3 > 0 ? p.cost / p.m3 : 0;
     return {
       key: p.key,
       label: barLabel(p, kind, i),
       a: kc ? p.heat * perM3 : p.heat,
-      b: kc ? p.base * perM3 + p.fixed : p.base,
+      b: kc ? p.base * perM3 : p.base,
       t: kind === 'year' ? null : p.tAvg,
       partial: !p.complete,
     };
   });
   const hasTemp = bars.some((b) => b.t != null);
-  h += `<section class="card chart-card">${barChart(bars, { unit: ui.statsUnit, sel: sel?.key })}${chartLegend(hasTemp).replace('voda a vaření', kc ? 'voda, vaření a stálé platby' : 'voda a vaření')}</section>`;
+  h += `<section class="card chart-card">${barChart(bars, { unit: ui.statsUnit, sel: sel?.key })}${chartLegend(hasTemp)}</section>`;
 
   if (sel) h += periodDetail(sel, kind);
   h += insightCards();
@@ -537,7 +583,7 @@ function viewStats() {
 }
 
 function periodDetail(p, kind) {
-  const perM3 = p.m3 > 0 ? p.variable / p.m3 : 0;
+  const perM3 = p.m3 > 0 ? p.cost / p.m3 : 0;
   const ly = kind === 'year' ? null : yearBefore(A, p, kind);
   const row = (label, val) => `<div class="list-row"><span>${label}</span><b>${val}</b></div>`;
   let h = `<section class="card"><div class="eyebrow">${periodTitle(p, kind)}</div>
@@ -545,10 +591,7 @@ function periodDetail(p, kind) {
     <div class="stat"><b>${fmtNum(p.cost)}</b><span>Kč</span></div>
     <div class="stat"><b>${p.tAvg == null ? '–' : fmtNum(p.tAvg, 1)}</b><span>°C průměr</span></div></div>
     ${row('Topení', `${fmtM3(p.heat)} · ${fmtKc(p.heat * perM3)}`)}
-    ${row('Teplá voda a vaření', `${fmtM3(p.base)} · ${fmtKc(p.base * perM3)}`)}
-    ${row('Stálé platby', fmtKc(p.fixed))}
-    ${row('Energie', `${fmtNum(p.mwh * 1000)} kWh`)}
-    ${p.m3 > 0 ? row('Průměrně za m³ se vším', `${fmtNum(p.cost / p.m3, 2)} Kč`) : ''}`;
+    ${row('Teplá voda a vaření', `${fmtM3(p.base)} · ${fmtKc(p.base * perM3)}`)}`;
   if (ly) {
     const ch = ly.m3 > 0 ? p.m3 / ly.m3 - 1 : null;
     h += row('Před rokem', `${fmtM3(ly.m3)} · ${fmtKc(ly.cost)}${ly.tAvg != null ? ` · ${fmtTemp(ly.tAvg)}` : ''}`);
@@ -562,8 +605,7 @@ function periodDetail(p, kind) {
 function insightCards() {
   let h = '';
   const m = A.model;
-  const tar = tariffFor(A, todayKey());
-  const perM3 = pricePerM3(tar);
+  const perM3 = priceAt(A, todayKey());
   if (m.fitted) {
     const day = (t) => (m.base + m.heat * hdd(t)) * perM3;
     h += `<section class="card"><div class="eyebrow">Tvoje domácnost</div>
@@ -571,7 +613,7 @@ function insightCards() {
       <div class="list-row"><span>To je měsíčně asi</span><b>${fmtKc(m.base * 30.4 * perM3)}</b></div>
       <div class="list-row"><span>Den s průměrem 0 °C stojí</span><b>${fmtKc(day(0))}</b></div>
       <div class="list-row"><span>Den s průměrem −10 °C stojí</span><b>${fmtKc(day(-10))}</b></div>
-      <div class="small muted">Spočítáno ze všech odečtů a venkovních teplot, bez stálých plateb.</div></section>`;
+      <div class="small muted">Spočítáno ze všech odečtů a venkovních teplot podle dnešní ceny za m³.</div></section>`;
   } else {
     h += `<section class="card"><div class="eyebrow">Tvoje domácnost</div><p class="small muted">${state.place
       ? 'Rozdělení na topení a na vodu s vařením se zpřesní, až budou odečty z teplého i studeného období.'
@@ -589,37 +631,26 @@ function insightCards() {
 
 // ---------- Ceny ----------
 function viewPrices() {
-  const t = tariffFor(A, todayKey());
-  const ap = avgPrice(A);
+  const today = todayKey();
+  const cur = periodFor(A, today);
+  const adv = advanceAt(A, today);
   let h = header('Ceny', '');
-  if (state.tariffs.every((x) => x.approx)) {
-    h += noteBox('Ceny jsou zatím orientační: distribuce podle veřejného ceníku GasNet a cena plynu podle průměru nabídek. Až budeš mít smlouvu, přepiš je nebo načti soubor s ceníkem.', I.info);
-  } else if (tariffFor(A, todayKey())?.approx) {
-    h += noteBox('Ceník platný teď je jen odhad (označený „orientační“). Až zjistíš přesnou cenu, přepiš ho.', I.info);
+  if (cur?.approx) h += noteBox('Cena je zatím jen orientační. Až budeš znát svoji, ťukni na období a přepiš ji.', I.info);
+  h += `<section class="card hero"><div class="eyebrow">Platí teď</div><div class="hero-title">${fmtNum(cur?.price ?? 0, 2)} Kč/m³</div>
+    <div class="small muted">${adv ? `Záloha ${fmtKc(adv)} měsíčně` : 'Záloha není zadaná'}</div></section>`;
+
+  h += '<div class="label">Období</div>';
+  for (const p of [...state.periods].sort((a, b) => (a.from < b.from ? 1 : -1))) {
+    h += `<button class="hist" data-a="editPeriod" data-id="${p.id}"><span class="grow"><b>od ${fmtDate(parseKey(p.from))}</b>
+      <span class="small muted block">${p.advance ? `záloha ${fmtKc(p.advance)} měsíčně` : 'bez zálohy'}</span></span>
+      <span class="hist-r"><b>${fmtNum(p.price, 2)} Kč/m³</b>${p.approx ? '<span class="block"><span class="badge">orientační</span></span>' : ''}</span>${I.right}</button>`;
   }
-  h += `<section class="card hero"><div class="eyebrow">Platí teď</div><div class="hero-title">${fmtNum(pricePerM3(t), 2)} Kč/m³</div>
-    <div class="small muted">${fmtNum((pricePerM3(t) / t.kwh), 2)} Kč/kWh s DPH, k tomu stálé platby ${fmtKc(fixedPerMonth(t))} měsíčně</div>
-    ${ap ? `<div class="small mt">Se stálými platbami ti za posledních 12 měsíců vychází průměrně <b>${fmtNum(ap.perM3, 2)} Kč/m³</b>.</div>` : ''}</section>`;
+  h += `<button class="btn" data-a="newPeriod">${I.plus} Přidat období</button>
+    <p class="small muted">Cena za 1 m³ je se vším: plyn, distribuce, stálé platby i DPH. Stačí orientační. Když se změní cena nebo záloha, přidej období od data změny.</p>`;
 
-  const row = (label, val) => `<div class="list-row"><span>${label}</span><b>${val}</b></div>`;
-  h += `<section class="card"><h2 class="h2">Z čeho se cena skládá</h2>
-    ${row('Plyn (obchodník)', `${fmtNum(t.commodity, 2)} Kč/MWh`)}
-    ${row('Distribuce', `${fmtNum(t.dist, 2)} Kč/MWh`)}
-    ${row('Stálý plat obchodníka', `${fmtNum(t.commodityFee, 2)} Kč/měs.`)}
-    ${row('Stálý plat za distribuci', `${fmtNum(t.distFee, 2)} Kč/měs.`)}
-    ${row('DPH', `${fmtNum(t.vat)} %`)}
-    ${row('Přepočet', `1 m³ = ${fmtNum(t.kwh, 2)} kWh`)}
-    <div class="small muted">Ceny jsou bez DPH, jak bývají ve smlouvě. Plynoměr měří m³, ale účtuje se v kWh, proto přepočet.</div></section>`;
-
-  h += '<div class="label">Ceníky podle data platnosti</div>';
-  for (const x of [...state.tariffs].sort((a, b) => (a.from < b.from ? 1 : -1))) {
-    h += `<button class="hist" data-a="editTariff" data-id="${x.id}"><span class="grow"><b>od ${fmtDate(parseKey(x.from))}</b><span class="small muted block">${esc(x.label || '')}</span></span>
-      ${x.approx ? '<span class="badge">orientační</span>' : ''}${I.right}</button>`;
-  }
-  h += `<button class="btn" data-a="newTariff">${I.plus} Přidat ceník</button>`;
-
-  h += '<div class="label">Zálohy a vyúčtování</div>';
+  h += '<div class="label">Vyúčtování</div>';
   const B = billing(A, state);
+  if (B) h += billingCard(B);
   let period = 'nenastaveno';
   if (state.billing.start) {
     const s0 = B ? B.start : parseKey(state.billing.start);
@@ -627,15 +658,7 @@ function viewPrices() {
     period = `${fmtDate(s0)} – ${fmtDate(addDays(e0, -1))}`;
   }
   h += `<section class="card"><button class="list-row tap" data-a="editBilling"><span>Zúčtovací období</span><b>${period}</b></button>
-    <button class="list-row tap" data-a="editBilling"><span>Zálohy se platí</span><b>${state.billing.payDay || 15}. den v měsíci</b></button>`;
-  for (const a of [...state.advances].sort((x, y) => (x.from < y.from ? 1 : -1))) {
-    h += `<button class="list-row tap" data-a="editAdvance" data-id="${a.id}"><span>Záloha od ${fmtDate(parseKey(a.from))}</span><b>${fmtKc(a.amount)} měsíčně</b></button>`;
-  }
-  h += `<button class="btn sm mt" data-a="newAdvance">${I.plus} Přidat výši zálohy</button></section>`;
-  if (B) h += billingCard(B);
-
-  h += `<section class="card"><h2 class="h2">Ceník ze souboru</h2><p class="small muted">Soubor s ceníkem ti připravím ze smluv. Ulož ho do iCloud Drive a tady ho načti.</p>
-    <button class="btn" data-a="importPick">Načíst soubor</button></section>`;
+    <button class="list-row tap" data-a="editBilling"><span>Zálohy se platí</span><b>${state.billing.payDay || 15}. den v měsíci</b></button></section>`;
   return h;
 }
 
@@ -690,8 +713,7 @@ function sheetHtml() {
       <button class="btn big" data-a="closeSheet">Zpět</button>`;
   }
   if (s.kind === 'reading') return sheetReading(s.id);
-  if (s.kind === 'tariff') return sheetTariff(s.id);
-  if (s.kind === 'advance') return sheetAdvance(s.id);
+  if (s.kind === 'period') return sheetPeriod(s.id);
   if (s.kind === 'billing') return sheetBilling();
   return '';
 }
@@ -706,10 +728,9 @@ function sheetReading(id) {
   if (prev) {
     const dv = r.v - prev.v;
     const len = (r.t - prev.t) / DAY;
-    const tar = tariffFor(A, dkey(new Date(r.t)));
     h += `<div class="list-row"><span>Od předchozího odečtu</span><b>${fmtM3(dv, 2)} za ${fmtSpan(r.t - prev.t)}</b></div>
       <div class="list-row"><span>Průměrně za den</span><b>${fmtM3(dv / len, 2)}</b></div>
-      <div class="list-row"><span>Cena plynu bez stálých plateb</span><b>≈ ${fmtKc(dv * pricePerM3(tar))}</b></div>`;
+      <div class="list-row"><span>To stojí asi</span><b>${fmtKc(dv * priceAt(A, dkey(new Date(r.t))))}</b></div>`;
   }
   return h + `<div class="row2 mt"><button class="btn" data-a="editReading" data-id="${r.id}">${I.pencil} Upravit</button>
     <button class="btn danger" data-a="delReadingAsk" data-id="${r.id}">${I.trash} Smazat</button></div>
@@ -719,32 +740,19 @@ function sheetReading(id) {
 const numField = (id, label, val, hint, unit) => `<label class="field mt"><span>${label}${unit ? ` (${unit})` : ''}</span>
   <input class="inp" id="${id}" type="text" inputmode="decimal" value="${val == null ? '' : esc(String(val).replace('.', ','))}">${hint ? `<small class="muted">${hint}</small>` : ''}</label>`;
 
-function sheetTariff(id) {
-  const base = tariffFor(A, todayKey());
-  const t = state.tariffs.find((x) => x.id === id) || { ...base, id: null, from: todayKey(), label: '', approx: false };
-  return `<h3>${id ? 'Ceník' : 'Nový ceník'}</h3>
-    <p class="small muted">Ceny bez DPH, jak jsou ve smlouvě nebo na faktuře.</p>
-    <label class="field mt"><span>Platí od</span><input class="inp" id="t_from" type="date" value="${t.from}"></label>
-    <label class="field mt"><span>Název</span><input class="inp" id="t_label" type="text" value="${esc(t.label || '')}" placeholder="např. Smlouva 2027"></label>
-    ${numField('t_commodity', 'Cena plynu', t.commodity, 'Ve smlouvě „cena za odebraný plyn“.', 'Kč/MWh')}
-    ${numField('t_commodityFee', 'Stálý plat obchodníka', t.commodityFee, 'Měsíční poplatek dodavatele.', 'Kč/měsíc')}
-    ${numField('t_dist', 'Cena za distribuci', t.dist, 'Na faktuře „cena za distribuovaný plyn“.', 'Kč/MWh')}
-    ${numField('t_distFee', 'Stálý plat za distribuci', t.distFee, 'Na faktuře „stálý měsíční plat za kapacitu“.', 'Kč/měsíc')}
-    ${numField('t_vat', 'DPH', t.vat, '', '%')}
-    ${numField('t_kwh', 'Přepočet 1 m³ na kWh', t.kwh, 'Na vyúčtování: objemový koeficient × spalné teplo. Obvykle 10,4 až 10,7.', 'kWh/m³')}
-    <button class="btn primary big" data-a="saveTariff" data-id="${id || ''}">${I.check} Uložit</button>
-    ${id && state.tariffs.length > 1 ? `<button class="btn big danger" data-a="delTariffAsk" data-id="${id}">${I.trash} Smazat ceník</button>` : ''}
-    <button class="btn big" data-a="closeSheet">Zpět</button>`;
-}
-
-function sheetAdvance(id) {
-  const a = state.advances.find((x) => x.id === id) || { from: state.billing.start || todayKey(), amount: state.advances.at(-1)?.amount ?? '' };
-  return `<h3>${id ? 'Záloha' : 'Nová výše zálohy'}</h3>
-    <p class="small muted">Kolik měsíčně platíš dodavateli (s DPH) a od kdy. Když se záloha změní, přidej novou s datem změny.</p>
-    <label class="field mt"><span>Platí od</span><input class="inp" id="a_from" type="date" value="${a.from}"></label>
-    ${numField('a_amount', 'Záloha', a.amount, '', 'Kč/měsíc')}
-    <button class="btn primary big" data-a="saveAdvance" data-id="${id || ''}">${I.check} Uložit</button>
-    ${id ? `<button class="btn big danger" data-a="delAdvance" data-id="${id}">${I.trash} Smazat</button>` : ''}
+function sheetPeriod(id) {
+  const p = state.periods.find((x) => x.id === id);
+  const today = todayKey();
+  const cur = periodFor(A, today);
+  // Nové období převezme dnešní cenu a zálohu, stačí přepsat, co se změnilo.
+  const v = p || { from: today, price: cur?.approx ? null : cur?.price, advance: advanceAt(A, today) || null };
+  return `<h3>${p ? 'Období' : 'Nové období'}</h3>
+    <p class="small muted">Od kdy platí tahle cena a záloha. Platí, dokud nezačne další období.</p>
+    <label class="field mt"><span>Platí od</span><input class="inp" id="p_from" type="date" value="${v.from}"></label>
+    ${numField('p_price', 'Cena za 1 m³ se vším', v.price, 'Plyn, distribuce, stálé platby i DPH dohromady. Stačí orientačně.', 'Kč')}
+    ${numField('p_advance', 'Záloha', v.advance, 'Kolik měsíčně platíš dodavateli. Bez zálohy nech prázdné.', 'Kč/měsíc')}
+    <button class="btn primary big" data-a="savePeriod" data-id="${p ? p.id : ''}">${I.check} Uložit</button>
+    ${p && state.periods.length > 1 ? `<button class="btn big danger" data-a="delPeriodAsk" data-id="${p.id}">${I.trash} Smazat období</button>` : ''}
     <button class="btn big" data-a="closeSheet">Zpět</button>`;
 }
 
@@ -796,9 +804,9 @@ const actions = {
   zoomPhoto(el, ev) {
     const img = el.querySelector('img');
     if (!img) return;
-    const r = img.getBoundingClientRect();
-    const fx = (ev.clientX - r.left) / r.width;
-    const fy = (ev.clientY - r.top) / r.height;
+    const r = imgContentRect(img);
+    const fx = Math.min(1, Math.max(0, (ev.clientX - r.left) / r.width));
+    const fy = Math.min(1, Math.max(0, (ev.clientY - r.top) / r.height));
     const zoom = !el.classList.contains('zoomed');
     el.classList.toggle('zoomed', zoom);
     if (zoom) {
@@ -836,49 +844,36 @@ const actions = {
   openMonth(el) { ui.tab = 'stats'; ui.statsKind = 'month'; ui.statsSel = el.dataset.k; render(); window.scrollTo(0, 0); },
   openStats() { ui.tab = 'stats'; ui.statsKind = 'week'; ui.statsSel = null; render(); window.scrollTo(0, 0); },
 
-  newTariff() { ui.sheet = { kind: 'tariff', id: null }; render(); },
-  editTariff(el) { ui.sheet = { kind: 'tariff', id: el.dataset.id }; render(); },
-  saveTariff(el) {
-    const f = {
-      from: val('t_from'), label: val('t_label').trim(),
-      commodity: parseNum(val('t_commodity')), commodityFee: parseNum(val('t_commodityFee')),
-      dist: parseNum(val('t_dist')), distFee: parseNum(val('t_distFee')), vat: parseNum(val('t_vat')), kwh: parseNum(val('t_kwh')),
-    };
-    if (!/^\d{4}-\d\d-\d\d$/.test(f.from)) return toast('Vyplň datum, od kdy ceník platí');
-    if (['commodity', 'commodityFee', 'dist', 'distFee', 'vat'].some((k) => f[k] == null || f[k] < 0)) return toast('Vyplň všechny ceny čísly');
-    if (f.kwh == null || f.kwh < 8 || f.kwh > 13) return toast('Přepočet bývá mezi 9 a 12 kWh/m³');
+  newPeriod() { ui.sheet = { kind: 'period', id: null }; render(); },
+  editPeriod(el) { ui.sheet = { kind: 'period', id: el.dataset.id }; render(); },
+  savePeriod(el) {
+    const from = val('p_from');
+    const price = parseNum(val('p_price'));
+    const advText = val('p_advance').trim();
+    const advance = advText ? parseNum(advText) : null;
+    if (!/^\d{4}-\d\d-\d\d$/.test(from)) return toast('Vyplň datum, od kdy období platí');
+    if (price == null) return toast('Vyplň cenu za 1 m³');
+    if (price < 5 || price > 200) return toast('Cena za 1 m³ bývá kolem 30 Kč, zkontroluj ji');
+    if (advText && (advance == null || advance < 0)) return toast('Záloha musí být číslo');
     const id = el.dataset.id;
-    if (!f.label) f.label = `Ceník od ${fmtDate(parseKey(f.from))}`;
-    if (id) Object.assign(state.tariffs.find((x) => x.id === id), f, { approx: false });
-    else state.tariffs.push({ id: uid(), ...f, approx: false });
+    if (state.periods.some((x) => x.from === from && x.id !== id)) return toast('Od tohohle data už období je');
+    const rec = { from, price, advance: advance || null, approx: false };
+    if (id) Object.assign(state.periods.find((x) => x.id === id), rec);
+    else state.periods.push({ id: uid(), ...rec });
+    if (!state.billing.start && advance) state.billing.start = from;
     save();
     ui.sheet = null;
-    toast('Ceník uložen');
+    toast('Uloženo');
     render();
   },
-  delTariffAsk(el) {
+  delPeriodAsk(el) {
     const id = el.dataset.id;
-    confirmSheet('Smazat ceník?', 'Spotřeba v jeho období se přepočítá podle sousedního ceníku.', 'Smazat', () => {
-      state.tariffs = state.tariffs.filter((x) => x.id !== id);
+    const p = state.periods.find((x) => x.id === id);
+    confirmSheet('Smazat období?', `Období od ${fmtDate(parseKey(p.from))}. Spotřeba v něm se přepočítá podle předchozího období.`, 'Smazat', () => {
+      state.periods = state.periods.filter((x) => x.id !== id);
       save();
     });
   },
-  newAdvance() { ui.sheet = { kind: 'advance', id: null }; render(); },
-  editAdvance(el) { ui.sheet = { kind: 'advance', id: el.dataset.id }; render(); },
-  saveAdvance(el) {
-    const from = val('a_from');
-    const amount = parseNum(val('a_amount'));
-    if (!/^\d{4}-\d\d-\d\d$/.test(from)) return toast('Vyplň datum');
-    if (amount == null || amount < 0) return toast('Vyplň výši zálohy');
-    const id = el.dataset.id;
-    if (id) Object.assign(state.advances.find((x) => x.id === id), { from, amount });
-    else state.advances.push({ id: uid(), from, amount });
-    if (!state.billing.start) state.billing.start = from;
-    save();
-    ui.sheet = null;
-    render();
-  },
-  delAdvance(el) { state.advances = state.advances.filter((x) => x.id !== el.dataset.id); save(); ui.sheet = null; render(); },
   editBilling() { ui.sheet = { kind: 'billing' }; render(); },
   saveBilling() {
     const start = val('b_start');
@@ -890,7 +885,6 @@ const actions = {
     ui.sheet = null;
     render();
   },
-  importPick() { $('#restoreFile').click(); },
 
   async searchPlace() {
     const q = val('placeQ').trim();
@@ -925,7 +919,7 @@ const actions = {
   backupPhotos() { doBackup(true); },
   restorePick() { $('#restoreFile').click(); },
   wipeAsk() {
-    confirmSheet('Smazat všechna data?', 'Smažou se všechny odečty, fotky, ceníky i zálohy. Nejdřív si radši udělej zálohu.', 'Smazat vše', async () => {
+    confirmSheet('Smazat všechna data?', 'Smažou se všechny odečty, fotky, ceny i zálohy. Nejdřív si radši udělej zálohu.', 'Smazat vše', async () => {
       replaceState({});
       await clearPhotos().catch(() => {});
       toast('Data smazána');
@@ -949,6 +943,22 @@ document.addEventListener('input', (e) => {
     ui.entry.digits = d;
     refreshEntryDom();
   }
+});
+
+document.addEventListener('focusin', (e) => {
+  if (e.target.id === 'digits') startTyping();
+});
+document.addEventListener('focusout', (e) => {
+  if (e.target.id !== 'digits') return;
+  setTimeout(() => { if (document.activeElement?.id !== 'digits') stopTyping(); }, 0);
+});
+// Ťuknutí na fotku při psaní nemá zavřít klávesnici (fotka jde dál přibližovat).
+document.addEventListener('mousedown', (e) => {
+  if (document.body.classList.contains('typing') && e.target.closest('.photo-box')) e.preventDefault();
+});
+window.visualViewport?.addEventListener('resize', () => {
+  if (document.body.classList.contains('typing')) fitTypingPhoto();
+  else fullH = viewH();
 });
 
 document.addEventListener('change', (e) => {
@@ -1079,16 +1089,6 @@ async function doBackup(withPhotos) {
   done();
 }
 
-function cleanTariff(t) {
-  const n = (v) => { const x = parseNum(v); return x == null ? null : x; };
-  const out = {
-    id: String(t.id || uid()), from: String(t.from || ''), label: String(t.label || ''), approx: !!t.approx,
-    commodity: n(t.commodity), commodityFee: n(t.commodityFee), dist: n(t.dist), distFee: n(t.distFee), vat: n(t.vat ?? 21), kwh: n(t.kwh ?? 10.5),
-  };
-  if (!/^\d{4}-\d\d-\d\d$/.test(out.from) || ['commodity', 'commodityFee', 'dist', 'distFee', 'vat', 'kwh'].some((k) => out[k] == null)) return null;
-  return out;
-}
-
 $('#restoreFile').addEventListener('change', async (e) => {
   const f = e.target.files?.[0];
   e.target.value = '';
@@ -1098,21 +1098,6 @@ $('#restoreFile').addEventListener('change', async (e) => {
     data = JSON.parse(await f.text());
   } catch {
     toast('Soubor nejde přečíst');
-    return;
-  }
-  if (data?.app === 'plyn-cenik' && Array.isArray(data.tariffs)) {
-    const tariffs = data.tariffs.map(cleanTariff);
-    if (!tariffs.length || tariffs.some((t) => !t)) { toast('V ceníku chybí některé údaje'); return; }
-    const advances = Array.isArray(data.advances)
-      ? data.advances.filter((a) => /^\d{4}-\d\d-\d\d$/.test(a.from) && parseNum(a.amount) != null).map((a) => ({ id: uid(), from: a.from, amount: parseNum(a.amount) }))
-      : null;
-    confirmSheet('Načíst ceník?', `${tariffs.length} ${plural(tariffs.length, 'ceník nahradí', 'ceníky nahradí', 'ceníků nahradí')} současné ceny${advances ? ' a zálohy' : ''}. Odečty zůstanou.`, 'Načíst', () => {
-      state.tariffs = tariffs;
-      if (advances) state.advances = advances;
-      if (data.billing?.start) state.billing = { ...state.billing, ...data.billing };
-      save();
-      toast('Ceník načten');
-    }, false);
     return;
   }
   if (data?.app === 'plyn' && Array.isArray(data.readings)) {
@@ -1136,7 +1121,7 @@ $('#restoreFile').addEventListener('change', async (e) => {
     });
     return;
   }
-  toast('Tohle není záloha ani ceník z aplikace Plyn');
+  toast('Tohle není záloha z aplikace Plyn');
 });
 
 // ---------- offline režim (service worker) ----------

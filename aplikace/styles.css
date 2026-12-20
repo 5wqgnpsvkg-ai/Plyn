@@ -192,6 +192,12 @@ input[type="date"].inp, input[type="datetime-local"].inp { text-align: left; }
 .photo-box.missing, figure.missing { display: none; }
 .photo-tools { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-top: 6px; }
 .photo-add { width: 100%; min-height: 64px; border-style: dashed; color: var(--muted); }
+/* Psaní stavu: fotka zůstane vidět nad klávesnicí, hned pod ní číslice. */
+body.typing .entry .photo-tools, body.typing .entry .entry-time, body.typing #dateSrc,
+body.typing .entry .meter-label, body.typing .entry .meter-hint, body.typing .bar-nav { display: none; }
+body.typing .entry .photo-box { height: var(--photo-h, 40vh); max-height: none; }
+body.typing .entry .photo-box:not(.zoomed) img { height: 100%; object-fit: contain; }
+body.typing .entry .meter { margin-top: 10px; }
 .photo-view { margin: 12px 0 4px; }
 .photo-view img { display: block; width: 100%; border-radius: 14px; background: var(--surface2); }
 

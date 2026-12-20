@@ -1,6 +1,6 @@
 // Service worker: aplikace funguje i bez signálu (u plynoměru ve sklepě).
 // Ukládá jen vlastní soubory aplikace. Požadavky na službu počasí jdou vždy přímo na internet.
-const VERSION = 'plyn-0.1.1';
+const VERSION = 'plyn-0.1.2';
 const ASSETS = [
   './',
   './index.html',
