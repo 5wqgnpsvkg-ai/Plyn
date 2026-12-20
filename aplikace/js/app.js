@@ -15,7 +15,7 @@ import {
 } from './photos.js';
 import { barChart, chartLegend } from './charts.js';
 
-export const APP_VERSION = '0.1.0';
+export const APP_VERSION = '0.1.1';
 
 const ui = {
   tab: 'home',
@@ -180,7 +180,7 @@ function viewHome() {
     else if (B.advice?.kind === 'down') advice = noteBox(`Platíš víc, než protopíš. Zálohu si můžeš snížit asi o ${fmtKc(B.advice.perMonth)} měsíčně.`, I.info);
     h += `<div class="tile wide tap" role="button" tabindex="0" data-a="nav" data-tab="prices"><span class="eyebrow">Zálohy</span>
       <span class="tile-split"><b class="${B.balanceNow >= 0 ? '' : 'neg'}">${fmtSigned(B.balanceNow)}</b><span class="small muted">${word(B.balanceNow)} ke dnešku</span></span>
-      <span class="small">K vyúčtování ${fmtDate(B.end)} odhadem <b class="inline ${B.balanceEnd >= 0 ? '' : 'neg'}">${fmtSigned(B.balanceEnd)}</b></span>${advice}</div>`;
+      <span class="small">K vyúčtování ${fmtDate(addDays(B.end, -1))} odhadem <b class="inline ${B.balanceEnd >= 0 ? '' : 'neg'}">${fmtSigned(B.balanceEnd)}</b></span>${advice}</div>`;
   } else if (A.R.length) {
     h += `<div class="tile wide tap" role="button" tabindex="0" data-a="nav" data-tab="prices"><span class="eyebrow">Zálohy</span>
       <span class="small muted">Zadej v Cenách výši záloh a uvidíš, jestli ti vyjde přeplatek, nebo nedoplatek.</span></div>`;
@@ -203,7 +203,7 @@ function billingCard(B) {
   return `<section class="card"><div class="eyebrow">Zálohy</div>
     <div class="big ${B.balanceNow >= 0 ? '' : 'neg'}">${fmtSigned(B.balanceNow)}</div>
     <div class="small muted">${word(B.balanceNow)} ke dnešku · zaplaceno ${fmtKc(B.paidNow)}, plyn ${fmtKc(B.costNow.cost)}</div>
-    <div class="small mt">K vyúčtování ${fmtDate(B.end)} odhadem <b class="${B.balanceEnd >= 0 ? '' : 'neg'}">${fmtSigned(B.balanceEnd)}</b> (${word(B.balanceEnd)})</div>
+    <div class="small mt">K vyúčtování ${fmtDate(addDays(B.end, -1))} odhadem <b class="${B.balanceEnd >= 0 ? '' : 'neg'}">${fmtSigned(B.balanceEnd)}</b> (${word(B.balanceEnd)})</div>
     ${B.measured < 0.6 ? '<div class="small muted">Velká část období je zatím jen odhad, odečtů je málo.</div>' : ''}${advice}</section>`;
 }
 
@@ -213,8 +213,8 @@ function setupHints() {
     h += `<section class="card notice"><div><b>Nastav obec pro teploty</b><div class="small muted">Aplikace pak rozpozná, kolik jde na topení a kolik na vodu a vaření, a porovná zimy mezi sebou.</div></div>
       <button class="btn sm" data-a="nav" data-tab="settings">Nastavit</button></section>`;
   }
-  if (state.tariffs.some((t) => t.approx)) {
-    h += `<p class="small muted center">Ceny jsou zatím orientační. Až budeš mít smlouvu, uprav je v <a href="#" data-a="nav" data-tab="prices">Cenách</a>.</p>`;
+  if (tariffFor(A, todayKey())?.approx) {
+    h += `<p class="small muted center">Cena platná teď je jen odhad. Až budeš znát přesnou, uprav ji v <a href="#" data-a="nav" data-tab="prices">Cenách</a>.</p>`;
   }
   return h;
 }
@@ -592,8 +592,10 @@ function viewPrices() {
   const t = tariffFor(A, todayKey());
   const ap = avgPrice(A);
   let h = header('Ceny', '');
-  if (state.tariffs.some((x) => x.approx)) {
+  if (state.tariffs.every((x) => x.approx)) {
     h += noteBox('Ceny jsou zatím orientační: distribuce podle veřejného ceníku GasNet a cena plynu podle průměru nabídek. Až budeš mít smlouvu, přepiš je nebo načti soubor s ceníkem.', I.info);
+  } else if (tariffFor(A, todayKey())?.approx) {
+    h += noteBox('Ceník platný teď je jen odhad (označený „orientační“). Až zjistíš přesnou cenu, přepiš ho.', I.info);
   }
   h += `<section class="card hero"><div class="eyebrow">Platí teď</div><div class="hero-title">${fmtNum(pricePerM3(t), 2)} Kč/m³</div>
     <div class="small muted">${fmtNum((pricePerM3(t) / t.kwh), 2)} Kč/kWh s DPH, k tomu stálé platby ${fmtKc(fixedPerMonth(t))} měsíčně</div>
@@ -622,7 +624,7 @@ function viewPrices() {
   if (state.billing.start) {
     const s0 = B ? B.start : parseKey(state.billing.start);
     const e0 = B ? B.end : new Date(s0.getFullYear() + 1, s0.getMonth(), s0.getDate());
-    period = `${fmtDate(s0)} – ${fmtDate(e0)}`;
+    period = `${fmtDate(s0)} – ${fmtDate(addDays(e0, -1))}`;
   }
   h += `<section class="card"><button class="list-row tap" data-a="editBilling"><span>Zúčtovací období</span><b>${period}</b></button>
     <button class="list-row tap" data-a="editBilling"><span>Zálohy se platí</span><b>${state.billing.payDay || 15}. den v měsíci</b></button>`;
